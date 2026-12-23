@@ -12,8 +12,6 @@ import pymongo
 class LoginManager:
     """Handles user registration and authentication against MongoDB."""
 
-    SALT: bytes = b"$2b$12$ezgTynDsK3pzF8SStLuAPO"
-
     def __init__(
         self,
         mongo_uri: Optional[str] = None,
@@ -34,7 +32,7 @@ class LoginManager:
             raise ValueError(f"User already exists: {username}.")
 
         password_bytes = password.encode("utf-8")
-        hashed_password = bcrypt.hashpw(password_bytes, self.SALT)
+        hashed_password = bcrypt.hashpw(password_bytes, bcrypt.gensalt())
         self.collection.insert_one(
             {
                 "username": username,
@@ -49,8 +47,7 @@ class LoginManager:
             raise ValueError("Invalid username or password")
 
         password_bytes = password.encode("utf-8")
-        hashed_password = bcrypt.hashpw(password_bytes, self.SALT)
-        if user.get("password") != hashed_password:
+        if not bcrypt.checkpw(password_bytes, user["password"]):
             raise ValueError("Invalid username or password")
 
         print(f"Logged in successfully as: {username}")
