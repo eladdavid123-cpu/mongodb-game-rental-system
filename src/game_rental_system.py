@@ -104,6 +104,16 @@ class DBManager:
         self.game_collection.create_index([("platform", 1), ("scores.user", -1)])
         self.game_collection.create_index([("title", "text")])
 
+    @staticmethod
+    def _score_or_none(value: Any) -> Optional[float]:
+        """Store a missing score as null, because NaN would turn averages into NaN."""
+        return None if pd.isna(value) else float(value)
+
+    def _get_rented_games(self, username: str) -> list[dict[str, Any]]:
+        """Read the current rentals from the database, not from a login-time copy."""
+        user = self.user_collection.find_one({"username": username})
+        return (user or {}).get("rented_games") or []
+
     def load_csv(self, csv_path: str = "NintendoGames.csv") -> None:
         df = pd.read_csv(csv_path)
         df["genres"] = df["genres"].apply(
@@ -111,25 +121,30 @@ class DBManager:
         )
         df["is_rented"] = False
         df["scores"] = df.apply(
-            lambda row: {"user": row["user_score"], "meta": row["meta_score"]},
+            lambda row: {
+                "user": self._score_or_none(row["user_score"]),
+                "meta": self._score_or_none(row["meta_score"]),
+            },
             axis=1,
         )
         df.drop(columns=["user_score", "meta_score"], inplace=True, errors="ignore")
 
         records = df.to_dict("records")
         for game in records:
-            if self.game_collection.find_one({"title": game["title"]}) is None:
+            # The same title can be released on several platforms.
+            key = {"title": game["title"], "platform": game["platform"]}
+            if self.game_collection.find_one(key) is None:
                 self.game_collection.insert_one(game)
 
     def rent_game(self, user: dict[str, Any], game_title: str) -> str:
-        game = self.game_collection.find_one({"title": game_title})
-        if game is None or game.get("is_rented") is True:
-            return "failure"
-
-        self.game_collection.update_one(
-            {"_id": game["_id"]},
+        # Find and mark an available copy in one step, so it cannot be rented twice.
+        game = self.game_collection.find_one_and_update(
+            {"title": game_title, "is_rented": {"$ne": True}},
             {"$set": {"is_rented": True}},
         )
+        if game is None:
+            return "failure"
+
         rented_entry = {
             "game_id": game["_id"],
             "rental_date": datetime.now(),
@@ -142,8 +157,7 @@ class DBManager:
         return "success"
 
     def return_game(self, user: dict[str, Any], game_title: str) -> str:
-        rented_games = user.get("rented_games") or []
-        for entry in rented_games:
+        for entry in self._get_rented_games(user["username"]):
             if entry.get("title") == game_title:
                 game_id = entry["game_id"]
                 self.user_collection.update_one(
@@ -180,7 +194,7 @@ class DBManager:
         return list(self.user_collection.aggregate(pipeline))
 
     def recommend_games_by_genre(self, user: dict[str, Any]) -> list[str]:
-        rented_games = user.get("rented_games") or []
+        rented_games = self._get_rented_games(user["username"])
         if not rented_games:
             return ["No games rented"]
 
@@ -216,12 +230,13 @@ class DBManager:
 
     def decrement_scores(self, platform_name: str) -> None:
         self.game_collection.update_many(
-            {"platform": platform_name},
+            {"platform": platform_name, "scores.user": {"$type": "number"}},
             {"$inc": {"scores.user": -1}},
         )
 
     def get_average_score_per_platform(self) -> dict[str, float]:
         pipeline = [
+            {"$match": {"scores.user": {"$type": "number"}}},
             {"$group": {"_id": "$platform", "average_score": {"$avg": "$scores.user"}}},
             {
                 "$project": {
